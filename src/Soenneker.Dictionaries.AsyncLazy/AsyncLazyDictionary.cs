@@ -101,6 +101,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             _entries.Clear();
         }
 
+        List<Exception>? failures = null;
         for (var i = 0; i < entries.Length; i++)
         {
             Entry entry = entries[i].Value;
@@ -119,8 +120,18 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
                 continue; // A failed factory has no value to dispose.
             }
 
-            await DisposeValue(value).NoSync();
+            try
+            {
+                await DisposeValue(value).NoSync();
+            }
+            catch (Exception ex)
+            {
+                (failures ??= []).Add(ex);
+            }
         }
+
+        if (failures is not null)
+            throw new AggregateException(failures);
     }
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();

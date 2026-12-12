@@ -16,6 +16,19 @@ public class AsyncLazyDictionaryTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Dispose_continues_after_a_value_throws(CancellationToken cancellationToken)
+    {
+        var dictionary = new AsyncLazyDictionary<string, DisposableValue>();
+        var second = new DisposableValue();
+        await dictionary.Get("first", _ => new ValueTask<DisposableValue>(new DisposableValue { Fail = true }), cancellationToken);
+        await dictionary.Get("second", _ => new ValueTask<DisposableValue>(second), cancellationToken);
+
+        Func<Task> dispose = () => dictionary.DisposeAsync().AsTask();
+        await dispose.Should().ThrowAsync<AggregateException>();
+        second.Disposed.Should().BeTrue();
+    }
+
+    [Test]
     public async ValueTask Get_ShouldReturnStoredValue_WhenCalledMultipleTimes(CancellationToken cancellationToken)
     {
         // Arrange
@@ -151,6 +164,13 @@ public class AsyncLazyDictionaryTests : HostedUnitTest
     {
         internal bool Disposed { get; private set; }
 
-        public void Dispose() => Disposed = true;
+        internal bool Fail { get; init; }
+
+        public void Dispose()
+        {
+            Disposed = true;
+            if (Fail)
+                throw new InvalidOperationException();
+        }
     }
 }
