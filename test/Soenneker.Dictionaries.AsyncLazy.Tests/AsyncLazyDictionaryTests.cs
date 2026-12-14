@@ -160,6 +160,35 @@ public class AsyncLazyDictionaryTests : HostedUnitTest
         await dictionary.DisposeAsync();
     }
 
+    [Test]
+    public async Task Failed_factory_does_not_remove_replacement(CancellationToken cancellationToken)
+    {
+        var pending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<int> first = _dictionary.Get("retry", _ => new ValueTask<int>(pending.Task), cancellationToken).AsTask();
+        Task removal = _dictionary.Remove("retry", cancellationToken).AsTask();
+        (await _dictionary.Get("retry", _ => new ValueTask<int>(17), cancellationToken)).Should().Be(17);
+
+        pending.SetException(new InvalidOperationException());
+        await removal;
+        await FluentActions.Awaiting(() => first).Should().ThrowAsync<InvalidOperationException>();
+        (await _dictionary.Get("retry", _ => throw new Exception(), cancellationToken)).Should().Be(17);
+    }
+
+    [Test]
+    public async Task Cancelled_waiter_does_not_cancel_shared_value(CancellationToken cancellationToken)
+    {
+        var pending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<int> first = _dictionary.Get("shared", _ => new ValueTask<int>(pending.Task), cancellationToken).AsTask();
+        using var waiter = new CancellationTokenSource();
+        Task<int> second = _dictionary.Get("shared", _ => throw new Exception(), waiter.Token).AsTask();
+        waiter.Cancel();
+        await FluentActions.Awaiting(() => second).Should().ThrowAsync<OperationCanceledException>();
+
+        pending.SetResult(42);
+        (await first).Should().Be(42);
+        (await _dictionary.Get("shared", _ => throw new Exception(), cancellationToken)).Should().Be(42);
+    }
+
     private sealed class DisposableValue : IDisposable
     {
         internal bool Disposed { get; private set; }

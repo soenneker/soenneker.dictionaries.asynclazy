@@ -1,7 +1,6 @@
 using Soenneker.Extensions.ValueTask;
 using Soenneker.Extensions.Task;
 using System;
-using System.Linq;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,35 +11,48 @@ namespace Soenneker.Dictionaries.AsyncLazy;
 /// <inheritdoc cref="IAsyncLazyDictionary{TKey, TValue}" />
 public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKey, TValue> where TKey : notnull
 {
-    private readonly Dictionary<TKey, Entry> _entries = new();
-    private readonly object _lifecycleLock = new();
+    private readonly Dictionary<TKey, AsyncLazyEntry<TValue>> _entries = new();
+    private readonly Lock _lifecycleLock = new();
     private bool _disposed;
 
-    public async ValueTask<TValue> Get(TKey key, Func<CancellationToken, ValueTask<TValue>> factory, CancellationToken cancellationToken = default)
+    public ValueTask<TValue> Get(TKey key, Func<CancellationToken, ValueTask<TValue>> factory, CancellationToken cancellationToken = default)
     {
-        Task<TValue> task;
-
-        lock (_lifecycleLock)
+        try
         {
-            ThrowIfDisposed();
+            ValueTask<TValue> value;
+            lock (_lifecycleLock)
+            {
+                ThrowIfDisposed();
 
-            if (!_entries.TryGetValue(key, out Entry? entry))
-                entry = CreateEntry(key, factory, cancellationToken);
-            task = entry.Value.Value;
+                if (!_entries.TryGetValue(key, out AsyncLazyEntry<TValue>? entry))
+                {
+                    // Publish before invoking user code so recursive calls see the in-progress entry.
+                    entry = new AsyncLazyEntry<TValue>();
+                    _entries.Add(key, entry);
+                    entry.Value = CreateValue(key, entry, factory, cancellationToken).Preserve();
+                    entry.Initialized = true;
+                }
+                else if (!entry.Initialized)
+                {
+                    throw new InvalidOperationException("A value factory cannot recursively request its own key.");
+                }
+
+                value = entry.Value;
+            }
+
+            // Preserve keeps synchronous results inline and asynchronous results safe for multiple waiters.
+            if (value.IsCompleted || !cancellationToken.CanBeCanceled)
+                return value;
+
+            return new ValueTask<TValue>(value.AsTask().WaitAsync(cancellationToken));
         }
-
-        return await task.WaitAsync(cancellationToken).NoSync();
+        catch (Exception error)
+        {
+            return ValueTask.FromException<TValue>(error);
+        }
     }
 
-    private Entry CreateEntry(TKey key, Func<CancellationToken, ValueTask<TValue>> factory, CancellationToken cancellationToken)
-    {
-        Entry? candidate = null;
-        candidate = new Entry(() => CreateValue(key, candidate!, factory, cancellationToken));
-        _entries.Add(key, candidate);
-        return candidate;
-    }
-
-    private async Task<TValue> CreateValue(TKey key, Entry entry, Func<CancellationToken, ValueTask<TValue>> factory,
+    private async ValueTask<TValue> CreateValue(TKey key, AsyncLazyEntry<TValue> entry, Func<CancellationToken, ValueTask<TValue>> factory,
         CancellationToken cancellationToken)
     {
         try
@@ -51,7 +63,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
         {
             lock (_lifecycleLock)
             {
-                if (_entries.TryGetValue(key, out Entry? current) && ReferenceEquals(current, entry))
+                if (!_disposed && _entries.TryGetValue(key, out AsyncLazyEntry<TValue>? current) && ReferenceEquals(current, entry))
                     _entries.Remove(key, out _);
             }
 
@@ -61,7 +73,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
 
     public async ValueTask Remove(TKey key, CancellationToken cancellationToken = default)
     {
-        Entry? entry;
+        AsyncLazyEntry<TValue>? entry;
 
         lock (_lifecycleLock)
         {
@@ -70,14 +82,14 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             _entries.Remove(key, out entry);
         }
 
-        if (entry is null || !entry.Value.IsValueCreated)
+        if (entry is null || !entry.Initialized)
             return;
 
         TValue value;
 
         try
         {
-            value = await entry.Value.Value.NoSync();
+            value = await entry.Value.NoSync();
         }
         catch
         {
@@ -89,31 +101,27 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
 
     public async ValueTask DisposeAsync()
     {
-        KeyValuePair<TKey, Entry>[] entries;
-
         lock (_lifecycleLock)
         {
             if (_disposed)
                 return;
 
             _disposed = true;
-            entries = _entries.ToArray();
-            _entries.Clear();
         }
 
         List<Exception>? failures = null;
-        for (var i = 0; i < entries.Length; i++)
+        // Disposal bars new operations and prevents failed factories from removing entries.
+        foreach (var pair in _entries)
         {
-            Entry entry = entries[i].Value;
-
-            if (!entry.Value.IsValueCreated)
+            AsyncLazyEntry<TValue> entry = pair.Value;
+            if (!entry.Initialized)
                 continue;
 
             TValue value;
 
             try
             {
-                value = await entry.Value.Value.NoSync();
+                value = await entry.Value.NoSync();
             }
             catch
             {
@@ -130,6 +138,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             }
         }
 
+        _entries.Clear();
         if (failures is not null)
             throw new AggregateException(failures);
     }
@@ -148,15 +157,5 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             await asyncDisposable.DisposeAsync().NoSync();
         else if (value is IDisposable disposable)
             disposable.Dispose();
-    }
-
-    private sealed class Entry
-    {
-        internal readonly Lazy<Task<TValue>> Value;
-
-        internal Entry(Func<Task<TValue>> factory)
-        {
-            Value = new Lazy<Task<TValue>>(factory, LazyThreadSafetyMode.ExecutionAndPublication);
-        }
     }
 }
