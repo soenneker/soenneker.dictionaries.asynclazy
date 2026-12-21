@@ -151,11 +151,14 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             throw new ObjectDisposedException(nameof(AsyncLazyDictionary<TKey, TValue>));
     }
 
-    private static async ValueTask DisposeValue(TValue value)
+    private static ValueTask DisposeValue(TValue value)
     {
         if (value is IAsyncDisposable asyncDisposable)
-            await asyncDisposable.DisposeAsync().NoSync();
-        else if (value is IDisposable disposable)
+            return asyncDisposable.DisposeAsync();
+
+        if (value is IDisposable disposable)
             disposable.Dispose();
+
+        return default;
     }
 }

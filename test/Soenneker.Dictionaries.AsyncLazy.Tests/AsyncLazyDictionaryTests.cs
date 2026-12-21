@@ -16,6 +16,22 @@ public class AsyncLazyDictionaryTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Factory_can_resize_the_dictionary_before_returning(CancellationToken cancellationToken)
+    {
+        await using var dictionary = new AsyncLazyDictionary<int, int>();
+        int first = await dictionary.Get(0, async token =>
+        {
+            for (int key = 1; key <= 256; key++)
+                await dictionary.Get(key, static _ => new ValueTask<int>(1), token);
+
+            return 42;
+        }, cancellationToken);
+
+        first.Should().Be(42);
+        (await dictionary.Get(0, static _ => new ValueTask<int>(0), cancellationToken)).Should().Be(42);
+    }
+
+    [Test]
     public async Task Dispose_continues_after_a_value_throws(CancellationToken cancellationToken)
     {
         var dictionary = new AsyncLazyDictionary<string, DisposableValue>();
