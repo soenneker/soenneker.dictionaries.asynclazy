@@ -11,7 +11,7 @@ namespace Soenneker.Dictionaries.AsyncLazy;
 /// <inheritdoc cref="IAsyncLazyDictionary{TKey, TValue}" />
 public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKey, TValue> where TKey : notnull
 {
-    private readonly Dictionary<TKey, AsyncLazyEntry<TValue>> _entries = new();
+    private Dictionary<TKey, AsyncLazyEntry<TValue>>? _entries;
     private readonly Lock _lifecycleLock = new();
     private bool _disposed;
 
@@ -24,11 +24,12 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             {
                 ThrowIfDisposed();
 
-                if (!_entries.TryGetValue(key, out AsyncLazyEntry<TValue>? entry))
+                Dictionary<TKey, AsyncLazyEntry<TValue>> entries = _entries ?? CreateEntries();
+                if (!entries.TryGetValue(key, out AsyncLazyEntry<TValue>? entry))
                 {
                     // Publish before invoking user code so recursive calls see the in-progress entry.
                     entry = new AsyncLazyEntry<TValue>();
-                    _entries.Add(key, entry);
+                    entries.Add(key, entry);
                     entry.Value = CreateValue(key, entry, factory, cancellationToken).Preserve();
                     entry.Initialized = true;
                 }
@@ -52,6 +53,8 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
         }
     }
 
+    private Dictionary<TKey, AsyncLazyEntry<TValue>> CreateEntries() => _entries = new();
+
     private async ValueTask<TValue> CreateValue(TKey key, AsyncLazyEntry<TValue> entry, Func<CancellationToken, ValueTask<TValue>> factory,
         CancellationToken cancellationToken)
     {
@@ -63,7 +66,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
         {
             lock (_lifecycleLock)
             {
-                if (!_disposed && _entries.TryGetValue(key, out AsyncLazyEntry<TValue>? current) && ReferenceEquals(current, entry))
+                if (_entries is not null && _entries.TryGetValue(key, out AsyncLazyEntry<TValue>? current) && ReferenceEquals(current, entry))
                     _entries.Remove(key, out _);
             }
 
@@ -79,6 +82,12 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
         {
             ThrowIfDisposed();
             cancellationToken.ThrowIfCancellationRequested();
+            if (_entries is null)
+            {
+                ArgumentNullException.ThrowIfNull(key);
+                return;
+            }
+
             _entries.Remove(key, out entry);
         }
 
@@ -99,19 +108,24 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
         await DisposeValue(value).NoSync();
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
+        Dictionary<TKey, AsyncLazyEntry<TValue>>? entries;
         lock (_lifecycleLock)
         {
-            if (_disposed)
-                return;
-
             _disposed = true;
+            entries = _entries;
+            _entries = null;
         }
 
+        return entries is { Count: > 0 } ? DisposeEntries(entries) : default;
+    }
+
+    private static async ValueTask DisposeEntries(Dictionary<TKey, AsyncLazyEntry<TValue>> entries)
+    {
         List<Exception>? failures = null;
-        // Disposal bars new operations and prevents failed factories from removing entries.
-        foreach (var pair in _entries)
+        // Detached entries cannot be removed by a failing factory during enumeration.
+        foreach (var pair in entries)
         {
             AsyncLazyEntry<TValue> entry = pair.Value;
             if (!entry.Initialized)
@@ -121,7 +135,7 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
 
             try
             {
-                value = await entry.Value.NoSync();
+                value = entry.Value.IsCompletedSuccessfully ? entry.Value.Result : await entry.Value.NoSync();
             }
             catch
             {
@@ -138,7 +152,6 @@ public sealed class AsyncLazyDictionary<TKey, TValue> : IAsyncLazyDictionary<TKe
             }
         }
 
-        _entries.Clear();
         if (failures is not null)
             throw new AggregateException(failures);
     }

@@ -16,6 +16,35 @@ public class AsyncLazyDictionaryTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Removing_from_an_empty_dictionary_validates_keys_and_cancellation()
+    {
+        await using var dictionary = new AsyncLazyDictionary<string, int>();
+        await dictionary.Remove("missing");
+        await FluentActions.Awaiting(() => dictionary.Remove(null!).AsTask()).Should().ThrowAsync<ArgumentNullException>();
+        dictionary.Remove("missing", new CancellationToken(true)).IsCanceled.Should().BeTrue();
+        (await dictionary.Get("first", static _ => new ValueTask<int>(7))).Should().Be(7);
+    }
+
+    [Test]
+    public async Task Disposal_waits_for_pending_factories_and_continues_after_failure()
+    {
+        var dictionary = new AsyncLazyDictionary<int, DisposableValue>();
+        var failed = new TaskCompletionSource<DisposableValue>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = new TaskCompletionSource<DisposableValue>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<DisposableValue> first = dictionary.Get(1, _ => new ValueTask<DisposableValue>(failed.Task)).AsTask();
+        Task<DisposableValue> second = dictionary.Get(2, _ => new ValueTask<DisposableValue>(pending.Task)).AsTask();
+
+        ValueTask disposal = dictionary.DisposeAsync();
+        disposal.IsCompleted.Should().BeFalse();
+        await dictionary.DisposeAsync();
+        failed.SetException(new InvalidOperationException());
+        await FluentActions.Awaiting(() => first).Should().ThrowAsync<InvalidOperationException>();
+        pending.SetResult(new DisposableValue());
+        await disposal;
+        (await second).Disposed.Should().BeTrue();
+    }
+
+    [Test]
     public async Task Factory_can_resize_the_dictionary_before_returning(CancellationToken cancellationToken)
     {
         await using var dictionary = new AsyncLazyDictionary<int, int>();
